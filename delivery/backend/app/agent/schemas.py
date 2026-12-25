@@ -122,6 +122,7 @@ class ActionPayload(StrictModel):
 
 class AgentDecision(StrictModel):
     decision_type: DecisionType
+    intent: Intent | None = None
     action_payload: ActionPayload | None = None
     customer_response: str = ""
     reason_code: str = Field(min_length=1)

@@ -90,6 +90,10 @@ class ShipmentPrivateData(Base):
     encrypted_city = Column(LargeBinary, nullable=False)
     encrypted_pincode = Column(LargeBinary, nullable=False)
 
+    # Stable, non-reversible customer identity used for opt-out and future
+    # customer lookup. The phone itself remains encrypted above.
+    customer_phone_hmac = Column(String(128), nullable=True, index=True)
+
     preferred_language = Column(String(20), nullable=True)
 
     shipment = relationship(

@@ -175,7 +175,21 @@ class Conversation(Base):
 
     status = Column(String(30), default="OPEN", nullable=False)
 
+    # Agent state is deliberately separate from the lifecycle status above.
+    resolution_status = Column(String(30), default="unresolved", nullable=False)
+    pending_action = Column(JSON, nullable=True)
+    clarification_request = Column(JSON, nullable=True)
+    clarification_attempts = Column(Integer, default=0, nullable=False)
+    reminder_sent = Column(Boolean, default=False, nullable=False)
+    reminder_deadline = Column(DateTime(timezone=True), nullable=True)
+    reminder_accepted_at = Column(DateTime(timezone=True), nullable=True)
+
     human_takeover = Column(Boolean, default=False, nullable=False)
+    takeover_reason = Column(String(50), nullable=True)
+    takeover_at = Column(DateTime(timezone=True), nullable=True)
+    takeover_operator_id = Column(String(100), nullable=True)
+    handback_at = Column(DateTime(timezone=True), nullable=True)
+    handback_operator_id = Column(String(100), nullable=True)
 
     started_at = Column(DateTime(timezone=True), default=utc_now)
     last_message_at = Column(DateTime(timezone=True), nullable=True)
@@ -220,6 +234,12 @@ class Message(Base):
 
     channel_message_id = Column(String(150), nullable=True, unique=True)
     delivery_status = Column(String(30), default="PENDING")
+    message_kind = Column(String(30), nullable=True)
+    response_deadline = Column(DateTime(timezone=True), nullable=True)
+    provider_accepted_at = Column(DateTime(timezone=True), nullable=True)
+    delivered_at = Column(DateTime(timezone=True), nullable=True)
+    failed_at = Column(DateTime(timezone=True), nullable=True)
+    failure_reason = Column(String(100), nullable=True)
 
     created_at = Column(DateTime(timezone=True), default=utc_now)
 

@@ -12,9 +12,14 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.agent.orchestrator import DeterministicMockIntentProvider
 from app.api.schemas import InboundMessageCreate
-from app.core.security import phone_hmac
+from app.core.auth import CSRF_COOKIE, issue_conversation_access_token
+from app.core.database import SessionLocal
+from app.core.security import encrypt_text, phone_hmac
 from app.main import app
 from app.models import (
+    AuthSession,
+    ConversationAccessToken,
+    EvalConversation,
     AuditLog,
     Conversation,
     CustomerOptout,
@@ -78,6 +83,9 @@ def conversation_context():
             if conversation_ids:
                 db.execute(delete(Message).where(Message.conversation_id.in_(conversation_ids)))
                 db.execute(delete(ResolutionAction).where(ResolutionAction.conversation_id.in_(conversation_ids)))
+                db.execute(delete(EvalConversation).where(EvalConversation.conversation_id.in_(conversation_ids)))
+                db.execute(delete(AuthSession).where(AuthSession.conversation_id.in_(conversation_ids)))
+                db.execute(delete(ConversationAccessToken).where(ConversationAccessToken.conversation_id.in_(conversation_ids)))
                 db.execute(delete(Conversation).where(Conversation.id.in_(conversation_ids)))
             if event_ids:
                 db.execute(delete(AuditLog).where(AuditLog.entity_id.in_([str(x) for x in event_ids])))
@@ -96,8 +104,18 @@ def conversation_context():
             engine.dispose()
 
 
+def _authenticate_customer(client, conversation_id: int) -> dict:
+    with SessionLocal() as db:
+        raw_token = issue_conversation_access_token(db, conversation_id)
+        db.commit()
+    response = client.post("/api/v1/auth/customer/session", json={"access_token": raw_token})
+    assert response.status_code == 200, response.text
+    return {"X-CSRF-Token": client.cookies.get(CSRF_COOKIE) or ""}
+
+
 def send(conversation_id: int, message_id: str, text: str):
     with TestClient(app) as client:
+        headers = _authenticate_customer(client, conversation_id)
         return client.post(
             f"/api/v1/conversations/{conversation_id}/messages",
             json={
@@ -106,7 +124,36 @@ def send(conversation_id: int, message_id: str, text: str):
                 "channel": "webchat",
                 "channel_metadata": {"source": "integration-test"},
             },
+            headers=headers,
         )
+
+
+def send_action(conversation_id: int, action: str, context_id: str):
+    with TestClient(app) as client:
+        headers = _authenticate_customer(client, conversation_id)
+        return client.post(
+            f"/api/v1/conversations/{conversation_id}/messages",
+            json={"action": action, "context_id": context_id, "channel": "webchat"},
+            headers=headers,
+        )
+
+
+def add_outbound(session_factory, conversation_id: int, status: str, kind: str, suffix: str) -> None:
+    db = session_factory()
+    try:
+        db.add(
+            Message(
+                conversation_id=conversation_id,
+                direction="OUTBOUND",
+                encrypted_body=encrypt_text(f"outbound-{suffix}"),
+                channel_message_id=f"OUTBOUND-{suffix}",
+                delivery_status=status,
+                message_kind=kind,
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
 
 
 def test_valid_inbound_message_and_policy_decision_persisted(conversation_context):
@@ -117,6 +164,7 @@ def test_valid_inbound_message_and_policy_decision_persisted(conversation_contex
     assert body["processing_status"] == "processed"
     assert body["decision_type"] == "ask_clarification"
     assert body["outbound_message_id"] is not None
+    assert isinstance(body["assistant_message"], str)
 
     db = session_factory()
     try:
@@ -148,12 +196,24 @@ def test_duplicate_inbound_message_is_not_processed_twice(conversation_context):
 
 
 def test_invalid_conversation_and_payload(conversation_context):
-    response = send(999999999, "MSG-NOT-FOUND", "hello")
-    assert response.status_code == 404
+    own_id = conversation_context[2]["conversation_id"]
     with TestClient(app) as client:
+        unauthenticated = client.post(
+            "/api/v1/conversations/999999999/messages",
+            json={"channel_message_id": "MSG-NOT-FOUND", "text": "hello", "channel": "webchat"},
+        )
+        assert unauthenticated.status_code == 401
+        headers = _authenticate_customer(client, own_id)
+        unknown = client.post(
+            "/api/v1/conversations/999999999/messages",
+            json={"channel_message_id": "MSG-NOT-FOUND", "text": "hello", "channel": "webchat"},
+            headers=headers,
+        )
+        assert unknown.status_code in (403, 404)
         response = client.post(
-            f"/api/v1/conversations/{conversation_context[2]['conversation_id']}/messages",
+            f"/api/v1/conversations/{own_id}/messages",
             json={"channel_message_id": "bad id", "text": ""},
+            headers=headers,
         )
     assert response.status_code == 422
 
@@ -183,6 +243,26 @@ def test_stop_persists_optout_cancels_pending_and_blocks_future_processing(conve
         assert db.query(Message).filter(Message.conversation_id == context["conversation_id"], Message.direction == "OUTBOUND").count() == 1
     finally:
         db.close()
+
+
+def test_natural_language_optout_persists_and_blocks_future_processing(conversation_context):
+    session_factory, _, context = conversation_context
+
+    response = send(context["conversation_id"], "MSG-NATURAL-OPTOUT", "Please stop messaging me")
+
+    assert response.status_code == 201
+    assert response.json()["processing_status"] == "blocked"
+    db = session_factory()
+    try:
+        private = db.scalar(select(ShipmentPrivateData).where(ShipmentPrivateData.shipment_id == context["shipment_id"]))
+        assert db.scalar(select(CustomerOptout).where(CustomerOptout.customer_phone_hmac == private.customer_phone_hmac)) is not None
+    finally:
+        db.close()
+
+    future = send(context["conversation_id"], "MSG-NATURAL-OPTOUT-AFTER", "Can you help with delivery?")
+
+    assert future.status_code == 201
+    assert future.json()["processing_status"] == "blocked"
 
 
 def test_human_takeover_blocks_automated_reply(conversation_context):
@@ -260,5 +340,112 @@ def test_service_rolls_back_inbound_on_processing_failure(conversation_context):
             )
         db.rollback()
         assert db.scalar(select(Message).where(Message.channel_message_id == "MSG-ROLLBACK")) is None
+    finally:
+        db.close()
+
+
+def test_structured_request_human_persists_takeover_and_is_idempotent(conversation_context):
+    session_factory, _, context = conversation_context
+    first = send_action(context["conversation_id"], "REQUEST_HUMAN", "ACTION-HUMAN-1")
+    duplicate = send_action(context["conversation_id"], "REQUEST_HUMAN", "ACTION-HUMAN-1")
+    assert first.status_code == 201 and first.json()["action_status"] == "applied"
+    assert duplicate.status_code == 200 and duplicate.json()["action_status"] == "already_processed"
+    db = session_factory()
+    try:
+        conversation = db.get(Conversation, context["conversation_id"])
+        assert conversation.status == "human_takeover"
+        assert conversation.human_takeover is True
+        assert conversation.takeover_reason == "customer_requested"
+        assert db.query(Message).filter(Message.conversation_id == conversation.id, Message.direction == "OUTBOUND").count() == 0
+    finally:
+        db.close()
+
+
+def test_structured_optout_cancels_pending_after_takeover_and_blocks_future_messages(conversation_context):
+    session_factory, _, context = conversation_context
+    first = send(context["conversation_id"], "ACTION-BEFORE-OPTOUT", "I need help")
+    assert first.status_code == 201
+    takeover = send_action(context["conversation_id"], "REQUEST_HUMAN", "ACTION-HUMAN-2")
+    assert takeover.status_code == 201
+    optout = send_action(context["conversation_id"], "OPT_OUT", "ACTION-OPTOUT-1")
+    duplicate = send_action(context["conversation_id"], "OPT_OUT", "ACTION-OPTOUT-1")
+    assert optout.status_code == 201 and optout.json()["action_status"] == "applied"
+    assert duplicate.status_code == 200 and duplicate.json()["action_status"] == "already_processed"
+    db = session_factory()
+    try:
+        private = db.scalar(select(ShipmentPrivateData).where(ShipmentPrivateData.shipment_id == context["shipment_id"]))
+        conversation = db.get(Conversation, context["conversation_id"])
+        assert db.scalar(select(CustomerOptout).where(CustomerOptout.customer_phone_hmac == private.customer_phone_hmac)) is not None
+        assert conversation.resolution_status == "opted_out"
+        assert conversation.status == "closed"
+        outbound = db.scalars(select(Message).where(Message.conversation_id == conversation.id, Message.direction == "OUTBOUND")).all()
+        assert outbound and all(message.delivery_status == "CANCELLED" for message in outbound)
+        assert db.scalar(select(AuditLog).where(AuditLog.entity_type == "CONVERSATION", AuditLog.entity_id == str(conversation.id), AuditLog.action == "customer_opt_out")) is not None
+    finally:
+        db.close()
+    future = send(context["conversation_id"], "ACTION-AFTER-OPTOUT", "hello")
+    assert future.status_code == 201
+    assert future.json()["processing_status"] == "blocked"
+
+
+def test_structured_request_human_cancels_automated_but_preserves_operator_pending(conversation_context):
+    session_factory, _, context = conversation_context
+    add_outbound(session_factory, context["conversation_id"], "PENDING", "response", "REQUEST-AUTO-PENDING")
+    add_outbound(session_factory, context["conversation_id"], "PENDING", "operator", "REQUEST-OPERATOR-PENDING")
+
+    response = send_action(context["conversation_id"], "REQUEST_HUMAN", "ACTION-HUMAN-CANCEL-1")
+    assert response.status_code == 201
+    db = session_factory()
+    try:
+        rows = db.scalars(select(Message).where(Message.conversation_id == context["conversation_id"], Message.channel_message_id.like("OUTBOUND-REQUEST-%"))).all()
+        statuses = {message.message_kind: message.delivery_status for message in rows}
+        assert statuses == {"response": "CANCELLED", "operator": "PENDING"}
+    finally:
+        db.close()
+
+
+def test_operator_takeover_cancels_automated_but_preserves_operator_claimed(conversation_context):
+    from app.agent.state import TakeoverReason, take_over
+
+    session_factory, _, context = conversation_context
+    add_outbound(session_factory, context["conversation_id"], "CLAIMED", "response", "TAKEOVER-AUTO-CLAIMED")
+    add_outbound(session_factory, context["conversation_id"], "CLAIMED", "operator", "TAKEOVER-OPERATOR-CLAIMED")
+    db = session_factory()
+    try:
+        take_over(db, context["conversation_id"], TakeoverReason.OPERATOR_REQUESTED, "operator-1")
+        db.commit()
+        rows = db.scalars(select(Message).where(Message.conversation_id == context["conversation_id"], Message.channel_message_id.like("OUTBOUND-TAKEOVER-%"))).all()
+        statuses = {message.message_kind: message.delivery_status for message in rows}
+        assert statuses == {"response": "CANCELLED", "operator": "CLAIMED"}
+    finally:
+        db.close()
+
+
+def test_structured_optout_cancels_pending_and_claimed_operator_messages(conversation_context):
+    session_factory, _, context = conversation_context
+    add_outbound(session_factory, context["conversation_id"], "PENDING", "response", "OPTOUT-AUTO-PENDING")
+    add_outbound(session_factory, context["conversation_id"], "CLAIMED", "operator", "OPTOUT-OPERATOR-CLAIMED")
+
+    response = send_action(context["conversation_id"], "OPT_OUT", "ACTION-OPTOUT-CANCEL-1")
+    assert response.status_code == 201
+    db = session_factory()
+    try:
+        rows = db.scalars(select(Message).where(Message.conversation_id == context["conversation_id"], Message.channel_message_id.like("OUTBOUND-OPTOUT-%"))).all()
+        assert {message.delivery_status for message in rows} == {"CANCELLED"}
+    finally:
+        db.close()
+
+
+def test_natural_language_stop_cancels_pending_and_claimed_operator_messages(conversation_context):
+    session_factory, _, context = conversation_context
+    add_outbound(session_factory, context["conversation_id"], "CLAIMED", "response", "STOP-AUTO-CLAIMED")
+    add_outbound(session_factory, context["conversation_id"], "PENDING", "operator", "STOP-OPERATOR-PENDING")
+
+    response = send(context["conversation_id"], "MSG-STOP-CANCEL-1", "STOP")
+    assert response.status_code == 201
+    db = session_factory()
+    try:
+        rows = db.scalars(select(Message).where(Message.conversation_id == context["conversation_id"], Message.channel_message_id.like("OUTBOUND-STOP-%"))).all()
+        assert {message.delivery_status for message in rows} == {"CANCELLED"}
     finally:
         db.close()

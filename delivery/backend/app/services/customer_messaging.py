@@ -5,12 +5,15 @@ from dataclasses import dataclass
 from sqlalchemy.orm import Session
 
 from app.agent.delivery import queue_automated_reply
+from app.agent.gemini import GeminiIntentProvider
 from app.agent.orchestrator import AgentOrchestrator, DeterministicMockIntentProvider
 from app.agent.policy import PolicyEngine
 from app.agent.schemas import AgentDecision, DecisionType
+from app.agent.state import ConversationStatus, ResolutionStatus, TakeoverReason, customer_is_opted_out, load_state, record_customer_optout, save_state, take_over
 from app.api.schemas import InboundMessageCreate
 from app.core.security import decrypt_text, encrypt_text, phone_hmac
 from app.models import AuditLog, Conversation, Message
+from app.services.resolution_engine import create_pending_resolution_action
 
 
 class ConversationNotFoundError(ValueError):
@@ -27,6 +30,8 @@ class MessageProcessingResult:
     created: bool
     decision: AgentDecision | None = None
     outbound_message: Message | None = None
+    resolution_action: object | None = None
+    action: str | None = None
 
 
 def _customer_phone_hmac(conversation: Conversation) -> str:
@@ -89,30 +94,57 @@ def process_inbound_message(
     if payload.channel != (conversation.channel or "webchat"):
         raise MessageConflictError("message channel does not match the conversation")
 
+    channel_message_id = payload.context_id if payload.action else payload.channel_message_id
+
     existing = (
         db.query(Message)
-        .filter(Message.channel_message_id == payload.channel_message_id)
+        .filter(Message.channel_message_id == channel_message_id)
         .one_or_none()
     )
     if existing is not None:
         if existing.conversation_id != conversation_id or existing.direction != "INBOUND":
             raise MessageConflictError("channel_message_id belongs to another message")
-        return MessageProcessingResult(message=existing, created=False)
+        action = existing.message_kind.removeprefix("customer_action:") if existing.message_kind and existing.message_kind.startswith("customer_action:") else None
+        return MessageProcessingResult(message=existing, created=False, action=action)
 
     inbound = Message(
         conversation_id=conversation_id,
         direction="INBOUND",
-        encrypted_body=encrypt_text(payload.text),
-        channel_message_id=payload.channel_message_id,
+        encrypted_body=encrypt_text(payload.text or f"[{payload.action}]"),
+        channel_message_id=channel_message_id,
         delivery_status="RECEIVED",
-        message_kind="inbound",
+        message_kind=f"customer_action:{payload.action}" if payload.action else "inbound",
     )
     db.add(inbound)
     db.flush()
 
+    if payload.action is not None:
+        phone = _customer_phone_hmac(conversation)
+        if payload.action == "OPT_OUT":
+            record_customer_optout(db, phone, source="CUSTOMER_ACTION")
+            state = load_state(conversation)
+            state.resolution_status = ResolutionStatus.OPTED_OUT
+            state.conversation_status = ConversationStatus.CLOSED
+            save_state(conversation, state)
+            _cancel_pending_outbound(db, conversation_id)
+            decision = AgentDecision(decision_type=DecisionType.OPT_OUT, reason_code="customer_action_opt_out", automated_message_permitted=False)
+            db.add(AuditLog(actor="CUSTOMER", action="customer_opt_out", entity_type="CONVERSATION", entity_id=str(conversation_id), details={"source": "structured_action"}))
+        else:
+            if not customer_is_opted_out(db, phone):
+                if load_state(conversation).conversation_status != ConversationStatus.HUMAN_TAKEOVER:
+                    take_over(db, conversation_id, TakeoverReason.CUSTOMER_REQUESTED)
+                decision = AgentDecision(decision_type=DecisionType.ESCALATE_TO_HUMAN, customer_response="I will connect this conversation to our support team.", reason_code="customer_requested", automated_message_permitted=False)
+                db.add(AuditLog(actor="CUSTOMER", action="conversation_takeover", entity_type="CONVERSATION", entity_id=str(conversation_id), details={"reason": TakeoverReason.CUSTOMER_REQUESTED.value, "source": "structured_action"}))
+            else:
+                decision = AgentDecision(decision_type=DecisionType.NO_ACTION, reason_code="customer_opted_out", automated_message_permitted=False)
+        _audit_processing(db, inbound, decision, None)
+        db.flush()
+        return MessageProcessingResult(message=inbound, created=True, decision=decision, action=payload.action)
+
+    deterministic_fallback = DeterministicMockIntentProvider()
     orchestrator = AgentOrchestrator(
         db=db,
-        intent_provider=intent_provider or DeterministicMockIntentProvider(),
+        intent_provider=intent_provider or GeminiIntentProvider(fallback=deterministic_fallback),
         policy=policy or PolicyEngine(),
     )
     decision = orchestrator.process(
@@ -125,7 +157,18 @@ def process_inbound_message(
         _cancel_pending_outbound(db, conversation_id)
 
     outbound = None
-    if decision.automated_message_permitted:
+    resolution_action = None
+    if (
+        decision.decision_type == DecisionType.EXECUTE_ACTION
+        and decision.action_payload is not None
+        and decision.action_payload.action in {"reschedule_delivery", "validate_address", "switch_to_prepaid", "rto"}
+    ):
+        resolution_action, _ = create_pending_resolution_action(
+            db,
+            conversation_id,
+            decision.action_payload,
+        )
+    elif decision.automated_message_permitted:
         outbound = queue_automated_reply(db, conversation_id, decision)
 
     _audit_processing(db, inbound, decision, outbound)
@@ -135,4 +178,5 @@ def process_inbound_message(
         created=True,
         decision=decision,
         outbound_message=outbound,
+        resolution_action=resolution_action,
     )

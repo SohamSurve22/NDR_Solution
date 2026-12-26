@@ -18,6 +18,9 @@ from sqlalchemy.orm import sessionmaker
 from app.core.security import decrypt_text
 from app.main import app
 from app.models import (
+    AuthSession,
+    ConversationAccessToken,
+    EvalConversation,
     AuditLog,
     Conversation,
     Message,
@@ -79,6 +82,9 @@ def postgres_test_db():
                 if conversation_ids:
                     db.execute(delete(Message).where(Message.conversation_id.in_(conversation_ids)))
                     db.execute(delete(ResolutionAction).where(ResolutionAction.conversation_id.in_(conversation_ids)))
+                    db.execute(delete(EvalConversation).where(EvalConversation.conversation_id.in_(conversation_ids)))
+                    db.execute(delete(AuthSession).where(AuthSession.conversation_id.in_(conversation_ids)))
+                    db.execute(delete(ConversationAccessToken).where(ConversationAccessToken.conversation_id.in_(conversation_ids)))
                     db.execute(delete(Conversation).where(Conversation.id.in_(conversation_ids)))
                     event_ids = list(db.scalars(select(NdrEvent.id).where(NdrEvent.shipment_id.in_(shipment_ids))))
                     if event_ids:

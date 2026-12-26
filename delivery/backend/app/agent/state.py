@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.agent.exceptions import AgentStateError, ReplyNotAuthorized
@@ -120,7 +121,21 @@ def take_over(db: Session, conversation_id: int, reason: TakeoverReason, operato
         Message.conversation_id == conversation_id,
         Message.direction == "OUTBOUND",
         Message.delivery_status.in_(("PENDING", "CLAIMED")),
+        # Human takeover invalidates only automated replies. A queued
+        # operator message remains available to the operator.
+        or_(Message.message_kind.is_(None), Message.message_kind != "operator"),
     ).update({Message.delivery_status: "CANCELLED"}, synchronize_session="fetch")
+    # Pending automated actions must not remain executable after takeover.
+    # EXECUTING is deliberately left untouched: its external call is already
+    # in flight and must be reconciled by its owner rather than cancelled
+    # optimistically.
+    db.query(ResolutionAction).filter(
+        ResolutionAction.conversation_id == conversation_id,
+        ResolutionAction.status.in_(("PENDING", "REQUIRES_RECONCILIATION")),
+    ).update({
+        ResolutionAction.status: "FAILED",
+        ResolutionAction.error_code: "operator_takeover_invalidated",
+    }, synchronize_session=False)
     save_state(conversation, state)
     db.flush()
     return state

@@ -48,6 +48,8 @@ def normalize_phone(phone: str) -> str:
 
 
 def _utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc)
 
 

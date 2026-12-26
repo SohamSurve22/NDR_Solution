@@ -1,7 +1,8 @@
 from datetime import date, datetime, timedelta, timezone
 
 from app.agent.policy import PolicyEngine
-from app.agent.schemas import AgentIntent, ExtractedEntities, Intent, Language
+from app.agent.orchestrator import DeterministicMockIntentProvider
+from app.agent.schemas import ActionPayload, AgentIntent, ExtractedEntities, Intent, Language
 from app.agent.state import ConversationState, ConversationStatus, ResolutionStatus
 
 
@@ -26,12 +27,90 @@ def test_human_request_triggers_takeover():
 
 def test_valid_reschedule_and_date_rules():
     policy = PolicyEngine(today=date(2026, 12, 24))
+    state = ConversationState()
     valid = make_intent(Intent.RESCHEDULE_DELIVERY, requested_delivery_date=date(2026, 12, 26), requested_time_slot="evening")
-    assert policy.decide(valid, ConversationState()).decision_type.value == "execute_action"
+    confirm_prompt = policy.decide(valid, state)
+    assert confirm_prompt.decision_type.value == "ask_clarification"
+    assert confirm_prompt.reason_code == "reschedule_confirmation"
+    confirmed = policy.decide(make_intent(Intent.ORDER_NOT_RECOGNIZED, order_confirmation="yes"), state)
+    assert confirmed.decision_type.value == "execute_action"
+    assert confirmed.action_payload.requested_delivery_date == date(2026, 12, 26)
+    assert confirmed.action_payload.requested_time_slot.value == "evening"
     sunday = make_intent(Intent.RESCHEDULE_DELIVERY, requested_delivery_date=date(2026, 12, 27), requested_time_slot="morning")
     assert policy.decide(sunday, ConversationState()).reason_code == "sunday_not_allowed"
     late = make_intent(Intent.RESCHEDULE_DELIVERY, requested_delivery_date=date(2026, 12, 28), requested_time_slot="morning")
     assert policy.decide(late, ConversationState()).reason_code == "invalid_date"
+
+
+def test_reschedule_clarification_loop_and_frozen_clock_scenarios():
+    # Use a frozen non-Sunday application date (Thursday 2026-12-24):
+    # tomorrow=2026-12-25 (Fri), day after tomorrow=2026-12-26 (Sat), Sunday=2026-12-27.
+    frozen_today = date(2026, 12, 24)
+    provider = DeterministicMockIntentProvider(today=frozen_today)
+    policy = PolicyEngine(today=frozen_today)
+
+    # 1. "Reschedule to tomorrow evening." -> asks confirmation directly (no date loop!)
+    state = ConversationState()
+    d1 = policy.decide(provider.classify("Reschedule to tomorrow evening."), state)
+    assert d1.reason_code == "reschedule_confirmation"
+    assert "2026-12-25" in d1.customer_response and "evening" in d1.customer_response
+
+    # 2. "Reschedule to tomorrow evening." followed by "yes" -> execute_action once
+    d2 = policy.decide(provider.classify("yes"), state)
+    assert d2.decision_type.value == "execute_action"
+    assert d2.action_payload.requested_delivery_date == date(2026, 12, 25)
+    assert d2.action_payload.requested_time_slot.value == "evening"
+
+    # 3. Duplicate "yes" after confirmation does NOT produce a second execute_action
+    d3 = policy.decide(provider.classify("yes"), state)
+    assert d3.decision_type.value != "execute_action"
+
+    # 4. "Reschedule tomorrow." followed by "evening" -> merges date + slot
+    s_split = ConversationState()
+    r1 = policy.decide(provider.classify("Reschedule tomorrow."), s_split)
+    assert r1.reason_code == "missing_time_slot"
+    assert s_split.pending_action["requested_delivery_date"] == "2026-12-25"
+    r2 = policy.decide(provider.classify("evening"), s_split)
+    assert r2.reason_code == "reschedule_confirmation"
+    assert "2026-12-25" in r2.customer_response and "evening" in r2.customer_response
+
+    # 5. Slot already known, date missing -> "tomorrow" fills date and keeps slot
+    s_slot_first = ConversationState()
+    t1 = policy.decide(provider.classify("Reschedule evening."), s_slot_first)
+    assert t1.reason_code == "missing_date"
+    assert s_slot_first.pending_action["requested_time_slot"] == "evening"
+    t2 = policy.decide(provider.classify("tomorrow"), s_slot_first)
+    assert t2.reason_code == "reschedule_confirmation"
+    assert "2026-12-25" in t2.customer_response and "evening" in t2.customer_response
+
+    # 6. Invalid date (> 3 days ahead) rejected, preserves slot
+    s_bad = ConversationState()
+    b1 = policy.decide(provider.classify("Reschedule to 2027-01-10 evening"), s_bad)
+    assert b1.reason_code == "invalid_date"
+    assert s_bad.pending_action["requested_delivery_date"] is None
+    assert s_bad.pending_action["requested_time_slot"] == "evening"
+
+    # 7. Sunday exclusion (2026-12-27 is Sunday) rejected, preserves slot
+    s_sun = ConversationState()
+    u1 = policy.decide(provider.classify("Reschedule to 2026-12-27 morning"), s_sun)
+    assert u1.reason_code == "sunday_not_allowed"
+    assert s_sun.pending_action["requested_delivery_date"] is None
+    assert s_sun.pending_action["requested_time_slot"] == "morning"
+
+    # 8. Exact reproduction on 2026-12-26: "tomorrow" resolves to 2026-12-27 (Sunday) and explains it clearly!
+    p26 = DeterministicMockIntentProvider(today=date(2026, 12, 26))
+    pol26 = PolicyEngine(today=date(2026, 12, 26))
+    s26 = ConversationState()
+    assert p26.classify("Please reschedule my delivery to tomorrow evening").extracted_entities.requested_delivery_date == date(2026, 12, 27)
+    r26 = pol26.decide(p26.classify("Please reschedule my delivery to tomorrow evening"), s26)
+    assert r26.reason_code == "sunday_not_allowed"
+    assert "Sunday" in r26.customer_response
+    r26b = pol26.decide(p26.classify("tomorrow"), s26)
+    assert r26b.reason_code == "sunday_not_allowed"
+    assert "Sunday" in r26b.customer_response
+    r26c = pol26.decide(p26.classify("day after tomorrow"), s26)
+    assert r26c.reason_code == "reschedule_confirmation"
+    assert "2026-12-28" in r26c.customer_response and "evening" in r26c.customer_response
 
 
 def test_missing_reschedule_fields_clarify():
@@ -47,6 +126,22 @@ def test_address_requires_pincode():
     decision = policy.decide(make_intent(Intent.UPDATE_ADDRESS, address={"line1": "1 Main", "city": "Pune"}, pincode="411001"), state)
     assert decision.action_payload.action == "validate_address"
     assert state.resolution_status is ResolutionStatus.ADDRESS_VALIDATION_PENDING
+
+
+def test_placeholder_or_missing_address_only_requests_clarification():
+    intent = DeterministicMockIntentProvider().classify("I want to change my delivery address.")
+
+    decision = PolicyEngine(today=date(2026, 12, 24)).decide(intent, ConversationState())
+
+    assert decision.reason_code == "address_or_pincode_missing"
+    assert decision.action_payload is None
+
+
+def test_placeholder_address_cannot_create_tms_action_payload():
+    import pytest
+
+    with pytest.raises(ValueError):
+        ActionPayload(action="validate_address", address={"line1": ".", "city": "Pune"}, pincode="411001")
 
 
 def test_prepaid_never_fakes_payment_link():

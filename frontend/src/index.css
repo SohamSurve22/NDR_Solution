@@ -1,0 +1,4 @@
+@import "tailwindcss";
+
+@layer base { body { @apply bg-slate-100 text-slate-900; font-family: Inter, ui-sans-serif, system-ui, sans-serif; } }
+@layer components { .card { @apply rounded-xl border border-slate-200 bg-white shadow-sm; } .pill { @apply rounded-full px-2.5 py-1 text-xs font-semibold; } }

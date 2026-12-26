@@ -6,6 +6,13 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
+PLACEHOLDER_TEXT = {".", "..", "...", "?", "-", "_", "na", "n/a", "none", "null", "unknown", "tbd"}
+
+
+def is_placeholder_text(value: str | None) -> bool:
+    return value is None or not value.strip() or value.strip().lower() in PLACEHOLDER_TEXT
+
+
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -51,6 +58,15 @@ class AddressComponents(StrictModel):
     line1: str | None = Field(default=None, min_length=1)
     city: str | None = Field(default=None, min_length=1)
     landmark: str | None = Field(default=None, min_length=1)
+
+    @field_validator("line1", "city", "landmark", mode="before")
+    @classmethod
+    def reject_placeholder_text(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, str) and is_placeholder_text(value):
+            raise ValueError("address components must contain meaningful text")
+        return value.strip() if isinstance(value, str) else value
 
 
 class ExtractedEntities(StrictModel):
@@ -100,6 +116,7 @@ class ActionPayload(StrictModel):
     address: AddressComponents | None = None
     pincode: str | None = None
     payment_preference: str | None = None
+    confirmation: Literal["yes"] | None = None
 
     @field_validator("requested_time_slot", mode="before")
     @classmethod
@@ -117,6 +134,8 @@ class ActionPayload(StrictModel):
             raise ValueError("reschedule payload requires date and time slot")
         if self.action == "validate_address" and (self.address is None or self.pincode is None):
             raise ValueError("address payload requires address and pincode")
+        if self.action == "rto" and self.confirmation != "yes":
+            raise ValueError("rto requires explicit confirmation")
         return self
 
 

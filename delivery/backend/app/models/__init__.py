@@ -12,6 +12,7 @@ from sqlalchemy import (
     Numeric,
     LargeBinary,
     JSON,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import relationship
 
@@ -277,7 +278,14 @@ class ResolutionAction(Base):
 
     status = Column(String(30), default="PENDING", nullable=False)
 
+    attempt_count = Column(Integer, default=0, nullable=False)
+    claimed_at = Column(DateTime(timezone=True), nullable=True)
+    last_attempt_at = Column(DateTime(timezone=True), nullable=True)
+
     tms_reference = Column(String(150), nullable=True)
+    tms_http_status = Column(Integer, nullable=True)
+    tms_response_summary = Column(JSON, nullable=True)
+    trace_id = Column(String(200), nullable=True)
     error_code = Column(String(100), nullable=True)
 
     created_at = Column(DateTime(timezone=True), default=utc_now)
@@ -306,7 +314,92 @@ class CustomerOptout(Base):
 
 
 # --------------------------------------------------
-# 9. AUDIT LOGS
+# 9. OPERATORS (RBAC)
+# --------------------------------------------------
+
+class Operator(Base):
+    __tablename__ = "operators"
+
+    id = Column(Integer, primary_key=True)
+
+    username = Column(String(100), unique=True, nullable=False, index=True)
+    password_hash = Column(String(255), nullable=False)
+    role = Column(String(30), nullable=False, default="OPERATOR")
+    is_active = Column(Boolean, nullable=False, default=True, server_default="true")
+
+    created_at = Column(DateTime(timezone=True), default=utc_now)
+    updated_at = Column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+    last_login_at = Column(DateTime(timezone=True), nullable=True)
+
+
+# --------------------------------------------------
+# 10. AUTH SESSIONS (server-side, hashed tokens)
+# --------------------------------------------------
+
+class AuthSession(Base):
+    __tablename__ = "auth_sessions"
+
+    id = Column(Integer, primary_key=True)
+
+    token_hash = Column(String(64), unique=True, nullable=False, index=True)
+    role = Column(String(30), nullable=False)
+
+    operator_id = Column(Integer, ForeignKey("operators.id"), nullable=True, index=True)
+    conversation_id = Column(Integer, ForeignKey("conversations.id"), nullable=True, index=True)
+
+    created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
+
+
+# --------------------------------------------------
+# 11. CONVERSATION ACCESS CREDENTIALS (customer)
+# --------------------------------------------------
+
+class ConversationAccessToken(Base):
+    __tablename__ = "conversation_access_tokens"
+
+    id = Column(Integer, primary_key=True)
+
+    conversation_id = Column(
+        Integer,
+        ForeignKey("conversations.id"),
+        nullable=False,
+        index=True,
+    )
+    token_hash = Column(String(64), unique=True, nullable=False, index=True)
+
+    created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    consumed_at = Column(DateTime(timezone=True), nullable=True)
+
+
+# --------------------------------------------------
+# 12. EVALUATION CONVERSATION SCOPES
+# --------------------------------------------------
+
+class EvalConversation(Base):
+    __tablename__ = "eval_conversations"
+    __table_args__ = (
+        UniqueConstraint("api_key_hash", "awb", name="uq_eval_conversations_key_awb"),
+    )
+
+    id = Column(Integer, primary_key=True)
+
+    api_key_hash = Column(String(64), nullable=False, index=True)
+    awb = Column(String(100), nullable=False)
+    conversation_id = Column(
+        Integer,
+        ForeignKey("conversations.id"),
+        unique=True,
+        nullable=False,
+    )
+
+    created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+
+# --------------------------------------------------
+# 13. AUDIT LOGS
 # --------------------------------------------------
 
 class AuditLog(Base):
@@ -326,3 +419,28 @@ class AuditLog(Base):
     correlation_id = Column(String(100), nullable=True)
 
     created_at = Column(DateTime(timezone=True), default=utc_now)
+
+
+# --------------------------------------------------
+# 14. TMS POLLING CHECKPOINT STATE
+# --------------------------------------------------
+
+class TmsPollState(Base):
+    __tablename__ = "tms_poll_state"
+
+    id = Column(Integer, primary_key=True)
+
+    name = Column(String(100), unique=True, nullable=False, index=True)
+    last_page = Column(Integer, nullable=False, default=1, server_default="1")
+    last_seen_ndr_id = Column(String(100), nullable=True)
+
+    is_running = Column(Boolean, nullable=False, default=False, server_default="false")
+    last_poll_started_at = Column(DateTime(timezone=True), nullable=True)
+    last_poll_completed_at = Column(DateTime(timezone=True), nullable=True)
+    last_success_at = Column(DateTime(timezone=True), nullable=True)
+    last_error_code = Column(String(100), nullable=True)
+
+    events_ingested_total = Column(Integer, nullable=False, default=0, server_default="0")
+    conversations_initiated_total = Column(Integer, nullable=False, default=0, server_default="0")
+
+    updated_at = Column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)

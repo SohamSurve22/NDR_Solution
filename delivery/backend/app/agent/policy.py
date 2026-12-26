@@ -2,7 +2,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from app.agent.schemas import ActionPayload, AgentDecision, AgentIntent, DecisionType, Intent
+from app.agent.schemas import ActionPayload, AgentDecision, AgentIntent, DecisionType, DeliverySlot, Intent
 from app.agent.state import ConversationState, ResolutionStatus, TakeoverReason
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -27,6 +27,39 @@ class PolicyEngine:
             state.takeover_reason = TakeoverReason.CUSTOMER_REQUESTED
             state.takeover_at = datetime.now(timezone.utc)
             return AgentDecision(decision_type=DecisionType.ESCALATE_TO_HUMAN, customer_response="I will connect this conversation to our support team.", reason_code="customer_requested", automated_message_permitted=False)
+        if state.pending_action and state.pending_action.get("action") == "reschedule_confirmation":
+            confirmation = intent.extracted_entities.order_confirmation
+            if confirmation == "yes":
+                saved_date = state.pending_action.get("requested_delivery_date")
+                saved_slot = state.pending_action.get("requested_time_slot")
+                if saved_date and saved_slot:
+                    try:
+                        parsed_date = date.fromisoformat(saved_date)
+                        parsed_slot = DeliverySlot(saved_slot)
+                    except ValueError:
+                        state.pending_action = None
+                        return self._clarify(state, "Could you share your preferred delivery date and slot again?", "missing_date")
+                    payload = ActionPayload(
+                        action="reschedule_delivery",
+                        requested_delivery_date=parsed_date,
+                        requested_time_slot=parsed_slot,
+                    )
+                    state.resolution_status = ResolutionStatus.ACTION_PENDING
+                    state.pending_action = {**payload.model_dump(mode="json"), "status": "executing"}
+                    return AgentDecision(
+                        decision_type=DecisionType.EXECUTE_ACTION,
+                        action_payload=payload,
+                        customer_response="Thank you for confirming. I am submitting your reschedule request now.",
+                        reason_code="reschedule_pending_tms",
+                        automated_message_permitted=True,
+                    )
+            elif confirmation == "no":
+                state.pending_action = None
+                return self._clarify(
+                    state,
+                    "No problem. Please share a different delivery date (today to 3 days ahead, excluding Sunday) and slot (morning, afternoon, or evening).",
+                    "reschedule_cancelled",
+                )
         if intent.intent in {Intent.AMBIGUOUS, Intent.UNKNOWN} or intent.requires_clarification:
             if state.clarification_attempts >= 2:
                 state.conversation_status = state.conversation_status.HUMAN_TAKEOVER
@@ -36,18 +69,77 @@ class PolicyEngine:
             return self._clarify(state, intent.clarification_reason or "Could you tell me what you would like help with?", "clarification_required")
         if intent.intent == Intent.RESCHEDULE_DELIVERY:
             e = intent.extracted_entities
-            if e.requested_delivery_date is None:
+            draft = state.pending_action if (
+                state.pending_action
+                and state.pending_action.get("action") in {"reschedule_delivery_draft", "reschedule_confirmation"}
+            ) else {}
+            merged_date = e.requested_delivery_date
+            if merged_date is None and draft.get("requested_delivery_date"):
+                try:
+                    merged_date = date.fromisoformat(str(draft["requested_delivery_date"]))
+                except ValueError:
+                    merged_date = None
+            merged_slot = e.requested_time_slot
+            if merged_slot is None and draft.get("requested_time_slot"):
+                try:
+                    merged_slot = DeliverySlot(str(draft["requested_time_slot"]))
+                except ValueError:
+                    merged_slot = None
+
+            if merged_date is not None:
+                if merged_date < self._today() or merged_date > self._today() + timedelta(days=3):
+                    state.pending_action = {
+                        "action": "reschedule_delivery_draft",
+                        "status": "pending",
+                        "requested_delivery_date": None,
+                        "requested_time_slot": merged_slot.value if merged_slot else None,
+                    }
+                    return self._clarify(
+                        state,
+                        "Please choose a date from today through the next three days (excluding Sunday).",
+                        "invalid_date",
+                    )
+                if merged_date.weekday() == 6:
+                    state.pending_action = {
+                        "action": "reschedule_delivery_draft",
+                        "status": "pending",
+                        "requested_delivery_date": None,
+                        "requested_time_slot": merged_slot.value if merged_slot else None,
+                    }
+                    return self._clarify(
+                        state,
+                        "Sunday delivery is unavailable. Please choose another date from today through the next three days.",
+                        "sunday_not_allowed",
+                    )
+
+            if merged_date is None:
+                state.pending_action = {
+                    "action": "reschedule_delivery_draft",
+                    "status": "pending",
+                    "requested_delivery_date": None,
+                    "requested_time_slot": merged_slot.value if merged_slot else None,
+                }
                 return self._clarify(state, "What delivery date would you prefer (within the next three days)?", "missing_date")
-            if e.requested_time_slot is None:
+            if merged_slot is None:
+                state.pending_action = {
+                    "action": "reschedule_delivery_draft",
+                    "status": "pending",
+                    "requested_delivery_date": merged_date.isoformat(),
+                    "requested_time_slot": None,
+                }
                 return self._clarify(state, "Which slot works for you: morning, afternoon, or evening?", "missing_time_slot")
-            if e.requested_delivery_date < self._today() or e.requested_delivery_date > self._today() + timedelta(days=3):
-                return self._clarify(state, "Please choose a date from today through the next three days.", "invalid_date")
-            if e.requested_delivery_date.weekday() == 6:
-                return self._clarify(state, "Sunday delivery is unavailable. Please choose another date.", "sunday_not_allowed")
-            payload = ActionPayload(action="reschedule_delivery", requested_delivery_date=e.requested_delivery_date, requested_time_slot=e.requested_time_slot)
-            state.resolution_status = ResolutionStatus.ACTION_PENDING
-            state.pending_action = payload.model_dump(mode="json")
-            return AgentDecision(decision_type=DecisionType.EXECUTE_ACTION, action_payload=payload, customer_response="I have recorded your preferred delivery slot.", reason_code="reschedule_pending_tms", automated_message_permitted=True)
+
+            state.pending_action = {
+                "action": "reschedule_confirmation",
+                "status": "pending",
+                "requested_delivery_date": merged_date.isoformat(),
+                "requested_time_slot": merged_slot.value,
+            }
+            return self._clarify(
+                state,
+                f"Please confirm rescheduling your delivery to {merged_date.isoformat()} ({merged_slot.value}). Reply yes to confirm or no to change it.",
+                "reschedule_confirmation",
+            )
         if intent.intent == Intent.UPDATE_ADDRESS:
             e = intent.extracted_entities
             if e.address is None or e.pincode is None:
@@ -57,12 +149,21 @@ class PolicyEngine:
             state.pending_action = payload.model_dump(mode="json")
             return AgentDecision(decision_type=DecisionType.EXECUTE_ACTION, action_payload=payload, customer_response="I have recorded the address for serviceability validation.", reason_code="address_pending_serviceability", automated_message_permitted=True)
         if intent.intent == Intent.SWITCH_TO_PREPAID:
-            return AgentDecision(decision_type=DecisionType.NO_ACTION, customer_response="A payment link must be generated by the delivery system.", reason_code="payment_link_required", automated_message_permitted=True)
+            payload = ActionPayload(action="switch_to_prepaid", payment_preference="prepaid")
+            state.resolution_status = ResolutionStatus.ACTION_PENDING
+            state.pending_action = payload.model_dump(mode="json")
+            return AgentDecision(
+                decision_type=DecisionType.EXECUTE_ACTION,
+                action_payload=payload,
+                customer_response="I will prepare a secure payment link for this delivery.",
+                reason_code="payment_link_required",
+                automated_message_permitted=True,
+            )
         if intent.intent == Intent.ORDER_NOT_RECOGNIZED:
             confirmation = intent.extracted_entities.order_confirmation
             if state.pending_action and state.pending_action.get("action") == "order_not_recognized_confirmation":
                 if confirmation == "no":
-                    payload = ActionPayload(action="rto")
+                    payload = ActionPayload(action="rto", confirmation="yes")
                     state.resolution_status = ResolutionStatus.ACTION_PENDING
                     state.pending_action = payload.model_dump(mode="json")
                     return AgentDecision(decision_type=DecisionType.EXECUTE_ACTION, action_payload=payload, customer_response="I will send this order back for review.", reason_code="order_not_recognized_rto", automated_message_permitted=True)

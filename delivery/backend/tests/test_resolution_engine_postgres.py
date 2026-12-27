@@ -187,7 +187,7 @@ def test_successful_rescheduling_via_customer_message(resolution_context):
         action = db.get(ResolutionAction, response.json()["resolution_action_id"])
         assert action.status == ResolutionActionStatus.SUCCEEDED.value
         assert db.get(Shipment, context["shipment_id"]).status == "RESCHEDULED"
-        outbound = db.scalars(select(Message).where(Message.conversation_id == context["conversation_id"], Message.direction == "OUTBOUND")).all()
+        outbound = db.scalars(select(Message).where(Message.conversation_id == context["conversation_id"], Message.direction == "OUTBOUND").order_by(Message.id.asc())).all()
         assert len(outbound) == 2
         assert "rescheduled successfully" in decrypt_text(outbound[-1].encrypted_body)
     finally:

@@ -7,7 +7,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.responses import JSONResponse
 
-from app.core.auth import CSRF_COOKIE, SESSION_COOKIE
+from app.core.auth import CSRF_COOKIE, CUSTOMER_SESSION_COOKIE, SESSION_COOKIE
 from app.core.database import engine
 from app.api.auth import CSRF_EXEMPT_PATHS, csrf_token_valid, router as auth_router
 from app.api.ndr_events import router as ndr_events_router
@@ -68,7 +68,7 @@ async def csrf_protection(request, call_next):
         request.method in _UNSAFE_METHODS
         and path not in CSRF_EXEMPT_PATHS
         and not path.startswith("/api/eval/")
-        and request.cookies.get(SESSION_COOKIE)
+        and (request.cookies.get(SESSION_COOKIE) or request.cookies.get(CUSTOMER_SESSION_COOKIE))
         and not csrf_token_valid(request)
     ):
         return JSONResponse(status_code=403, content={"detail": "CSRF token missing or invalid"})

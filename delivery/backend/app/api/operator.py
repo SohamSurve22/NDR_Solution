@@ -20,7 +20,9 @@ from app.api.schemas import (
     OperatorMessageView,
     OperatorOverviewResponse,
     OperatorTakeoverRequest,
+    SimulateCustomerResponse,
 )
+from app.core.auth import access_token_ttl_seconds, issue_conversation_access_token
 from app.core.database import get_db
 from app.core.security import decrypt_text, encrypt_text
 from app.models import AuditLog, Conversation, Message, NdrEvent, ResolutionAction, Shipment
@@ -126,7 +128,10 @@ def overview(db: Session = Depends(get_db)):
     rate = round((rescued / total * 100) if total else 0.0, 2)
     contacted = db.query(func.count(func.distinct(Conversation.shipment_id))).join(
         Message, Message.conversation_id == Conversation.id
-    ).filter(Message.direction == "OUTBOUND").scalar() or 0
+    ).filter(
+        Message.direction == "OUTBOUND",
+        Message.delivery_status.in_(("DELIVERED", "PROVIDER_ACCEPTED")),
+    ).scalar() or 0
     resolved_statuses = ("rescheduled", "address_updated", "prepaid", "rto", "opted_out")
     resolved_rows = db.query(Conversation).filter(
         or_(Conversation.status == "CLOSED", Conversation.resolution_status.in_(resolved_statuses))
@@ -199,10 +204,11 @@ def conversations(
         )
     if search: query = query.filter(or_(Shipment.awb.ilike(f"%{search.strip()}%"), Shipment.brand.ilike(f"%{search.strip()}%")))
     total = query.count()
+    activity_ts = func.coalesce(Conversation.last_message_at, Conversation.started_at)
     order_clauses = (
-        (Conversation.last_message_at.asc().nullsfirst(), Conversation.id.asc())
+        (activity_ts.asc().nullsfirst(), Conversation.id.asc())
         if sort == "oldest"
-        else (Conversation.last_message_at.desc().nullslast(), Conversation.id.desc())
+        else (activity_ts.desc().nullslast(), Conversation.id.desc())
     )
     rows = query.order_by(*order_clauses).offset(offset).limit(limit).all()
     items = []
@@ -332,3 +338,26 @@ def operator_message(conversation_id: int, payload: OperatorMessageCreate, opera
         db.flush(); db.commit()
     except IntegrityError as exc: db.rollback(); raise HTTPException(status_code=409, detail="operator message could not be queued") from exc
     return {"message_id": message.id, "conversation_id": conversation_id, "delivery_status": message.delivery_status}
+
+
+@router.post("/conversations/{conversation_id}/simulate-customer", response_model=SimulateCustomerResponse)
+def simulate_customer(conversation_id: int, operator: str = Depends(require_operator), db: Session = Depends(get_db)):
+    conversation = _conversation_or_404(db, conversation_id)
+    if conversation.status == "closed" or conversation.resolution_status == "opted_out":
+        raise HTTPException(status_code=409, detail="closed or opted-out conversations cannot be simulated")
+    token = issue_conversation_access_token(db, conversation_id)
+    db.add(
+        AuditLog(
+            actor=f"operator:{operator}",
+            action="customer_simulation_started",
+            entity_type="CONVERSATION",
+            entity_id=str(conversation_id),
+            details={},
+        )
+    )
+    db.commit()
+    return {
+        "conversation_id": conversation_id,
+        "customer_access_token": token,
+        "access_token_expires_in": access_token_ttl_seconds(),
+    }

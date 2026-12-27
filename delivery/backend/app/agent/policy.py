@@ -162,7 +162,7 @@ class PolicyEngine:
         if intent.intent == Intent.ORDER_NOT_RECOGNIZED:
             confirmation = intent.extracted_entities.order_confirmation
             if state.pending_action and state.pending_action.get("action") == "order_not_recognized_confirmation":
-                if confirmation == "no":
+                if confirmation == "no" or confirmation is None:
                     payload = ActionPayload(action="rto", confirmation="yes")
                     state.resolution_status = ResolutionStatus.ACTION_PENDING
                     state.pending_action = payload.model_dump(mode="json")

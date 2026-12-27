@@ -52,11 +52,13 @@ export default function CustomerChat({ me, onLogout }: { me: AuthMe; onLogout: (
       attempted = true;
       const base = new URL(API, window.location.href);
       base.protocol = base.protocol === "https:" ? "wss:" : "ws:";
-      const socket = new WebSocket(`${base.href.replace(/\/$/, "")}/ws/conversations/${conversation.conversation_id}`);
+      const socket = new WebSocket(`${base.href.replace(/\/$/, "")}/ws/conversations/${conversation.conversation_id}?client=customer`);
       activeSocket = socket;
       socketRef.current = socket;
+      let opened = false;
       socket.onopen = () => {
         if (cancelled || socketRef.current !== socket) return;
+        opened = true;
         setConnection("connected");
         socket.send(JSON.stringify({ version: "1", type: "conversation.join", conversation_id: conversation.conversation_id }));
       };
@@ -113,6 +115,25 @@ export default function CustomerChat({ me, onLogout }: { me: AuthMe; onLogout: (
       socket.onclose = () => {
         if (socketRef.current === socket) socketRef.current = null;
         if (cancelled || activeSocket !== socket) return;
+        if (!opened) {
+          void authFetch(`${API}/auth/me?scope=customer`).then(async (res) => {
+            if (cancelled) return;
+            if (!res.ok) {
+              setConnection("offline");
+              setError("This chat session has expired or been replaced. Please start a new chat.");
+              return;
+            }
+            const meBody = (await res.json().catch(() => null)) as { conversation_id?: number } | null;
+            if (meBody?.conversation_id && meBody.conversation_id !== conversation.conversation_id) {
+              setConnection("offline");
+              setError("Another customer chat was opened in this browser. Close this tab or start a new chat.");
+              return;
+            }
+            setConnection("reconnecting");
+            retryTimer = window.setTimeout(connect, 2000);
+          });
+          return;
+        }
         setConnection("reconnecting");
         retryTimer = window.setTimeout(connect, 1500);
       };

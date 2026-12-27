@@ -16,6 +16,7 @@ from app.agent.exceptions import AgentStateError
 from app.agent.state import TakeoverReason, hand_back, take_over
 from app.api.schemas import InboundMessageCreate
 from app.core.auth import (
+    CUSTOMER_SESSION_COOKIE,
     ROLE_CUSTOMER,
     ROLE_OPERATOR,
     SESSION_COOKIE,
@@ -112,10 +113,15 @@ def notify_operator_dashboard(event_type: str, conversation_id: int | None = Non
 
 def _authenticate_operator_socket(raw_token: str | None) -> Principal | None:
     if not raw_token:
+        logger.warning("Operator WebSocket rejected: missing_cookie")
         return None
     with SessionLocal() as db:
         principal = resolve_principal(db, raw_token)
-        if principal is None or principal.role != ROLE_OPERATOR:
+        if principal is None:
+            logger.warning("Operator WebSocket rejected: invalid_or_expired_session")
+            return None
+        if principal.role != ROLE_OPERATOR:
+            logger.warning("Operator WebSocket rejected: wrong_role (%s)", principal.role)
             return None
         return principal
 
@@ -135,12 +141,20 @@ def _authenticate_socket(raw_token: str | None, conversation_id: int) -> Princip
     with SessionLocal() as db:
         principal = resolve_principal(db, raw_token)
         if principal is None:
+            logger.warning("WS auth detail (conv=%s): invalid_or_expired_token", conversation_id)
             return None
         if db.query(Conversation.id).filter(Conversation.id == conversation_id).first() is None:
+            logger.warning("WS auth detail (conv=%s): conversation_not_found", conversation_id)
             return None
         if principal.role == ROLE_CUSTOMER and principal.conversation_id != conversation_id:
+            logger.warning(
+                "WS auth detail (conv=%s): customer_session_scoped_to_conv_%s",
+                conversation_id,
+                principal.conversation_id,
+            )
             return None
         if principal.role not in {ROLE_CUSTOMER, ROLE_OPERATOR}:
+            logger.warning("WS auth detail (conv=%s): unsupported_role_%s", conversation_id, principal.role)
             return None
         return principal
 
@@ -150,6 +164,29 @@ def _revalidate_socket(raw_token: str | None, conversation_id: int, role: str) -
     if principal is None or principal.role != role:
         return None
     return principal
+
+
+def _mark_pending_delivered(conversation_id: int) -> None:
+    updated = False
+    with SessionLocal() as db:
+        now = datetime.now(timezone.utc)
+        rows = (
+            db.query(Message)
+            .filter(
+                Message.conversation_id == conversation_id,
+                Message.direction == "OUTBOUND",
+                Message.delivery_status == "PENDING",
+            )
+            .all()
+        )
+        for message in rows:
+            message.delivery_status = "DELIVERED"
+            message.delivered_at = now
+            updated = True
+        if updated:
+            db.commit()
+    if updated:
+        notify_operator_dashboard("dashboard.updated", conversation_id)
 
 
 def _history(conversation_id: int) -> list[dict[str, Any]]:
@@ -164,6 +201,7 @@ def _history(conversation_id: int) -> list[dict[str, Any]]:
                 "client_message_id": message.channel_message_id,
                 "direction": message.direction.lower(),
                 "message_kind": message.message_kind,
+                "delivery_status": message.delivery_status,
                 "text": decrypt_text(message.encrypted_body),
                 "created_at": message.created_at.isoformat() if message.created_at else _now(),
             }
@@ -177,9 +215,19 @@ def _message_event(message: Message, text: str) -> dict[str, Any]:
         "client_message_id": message.channel_message_id,
         "direction": message.direction.lower(),
         "message_kind": message.message_kind,
+        "delivery_status": message.delivery_status,
         "text": text,
         "created_at": message.created_at.isoformat() if message.created_at else _now(),
     }
+
+
+def _mark_outbound_delivered(message_id: int) -> None:
+    with SessionLocal() as db:
+        message = db.get(Message, message_id)
+        if message is not None and message.direction == "OUTBOUND" and message.delivery_status == "PENDING":
+            message.delivery_status = "DELIVERED"
+            message.delivered_at = datetime.now(timezone.utc)
+            db.commit()
 
 
 def _process_customer(conversation_id: int, client_message_id: str, text: str, action: str | None = None) -> list[dict[str, Any]]:
@@ -242,6 +290,10 @@ def _process_customer(conversation_id: int, client_message_id: str, text: str, a
             .first()
         )
         if outbound is not None:
+            if outbound.delivery_status == "PENDING":
+                outbound.delivery_status = "DELIVERED"
+                outbound.delivered_at = datetime.now(timezone.utc)
+                db.commit()
             events.append(_event("message.created", conversation_id, message=_message_event(outbound, decrypt_text(outbound.encrypted_body))))
         conversation = db.get(Conversation, conversation_id)
         if conversation is not None:
@@ -298,13 +350,33 @@ async def _error(websocket: WebSocket, conversation_id: int, code: str, message:
     await manager.send(websocket, _event("connection.error", conversation_id, code=code, message=message))
 
 
+def _resolve_socket_token(websocket: WebSocket, conversation_id: int) -> str | None:
+    """Select the appropriate session cookie without trusting any role query parameter."""
+    client_hint = websocket.query_params.get("client")
+    op_token = websocket.cookies.get(SESSION_COOKIE)
+    cust_token = websocket.cookies.get(CUSTOMER_SESSION_COOKIE)
+    if client_hint == "operator":
+        return op_token
+    if client_hint == "customer":
+        return cust_token or op_token
+    if cust_token and _authenticate_socket(cust_token, conversation_id) is not None:
+        return cust_token
+    return op_token
+
+
 @router.websocket("/ws/conversations/{conversation_id}")
 async def conversation_socket(websocket: WebSocket, conversation_id: int) -> None:
     # The role query parameter is ignored. Identity and role come from the
     # authenticated HttpOnly session cookie validated on the server.
-    raw_token = websocket.cookies.get(SESSION_COOKIE)
+    raw_token = await asyncio.to_thread(_resolve_socket_token, websocket, conversation_id)
     principal = await asyncio.to_thread(_authenticate_socket, raw_token, conversation_id)
     if principal is None:
+        logger.warning(
+            "Conversation WebSocket rejected for conversation %s: %s (origin=%s)",
+            conversation_id,
+            "missing_cookie" if not raw_token else "invalid_session_or_forbidden",
+            websocket.headers.get("origin", "none"),
+        )
         await websocket.close(code=1008)
         return
     role = "operator" if principal.role == ROLE_OPERATOR else "customer"
@@ -327,7 +399,10 @@ async def conversation_socket(websocket: WebSocket, conversation_id: int) -> Non
             event_type = event["type"]
             if event_type == "conversation.join":
                 joined = True
-                await manager.send(websocket, _event("conversation.join", conversation_id, role=role, history=_history(conversation_id)))
+                if role == "customer":
+                    await asyncio.to_thread(_mark_pending_delivered, conversation_id)
+                history = await asyncio.to_thread(_history, conversation_id)
+                await manager.send(websocket, _event("conversation.join", conversation_id, role=role, history=history))
                 continue
             if not joined:
                 await _error(websocket, conversation_id, "not_joined", "Join the conversation before sending events")
@@ -373,6 +448,11 @@ async def conversation_socket(websocket: WebSocket, conversation_id: int) -> Non
                         events = await asyncio.to_thread(_process_operator_message, conversation_id, operator or "operator", client_message_id, text.strip())
                     await manager.send(websocket, _event("message.ack", conversation_id, client_message_id=client_message_id, accepted=True))
                     for item in events:
+                        if role == "operator" and item.get("type") == "message.created" and isinstance(item.get("message"), dict):
+                            msg_id = item["message"].get("message_id")
+                            if isinstance(msg_id, int) and len(manager.connections.get(conversation_id, ())) > 0:
+                                await asyncio.to_thread(_mark_outbound_delivered, msg_id)
+                                item["message"]["delivery_status"] = "DELIVERED"
                         await manager.broadcast(conversation_id, item)
                     await operator_manager.broadcast({"version": "1", "type": "dashboard.updated", "conversation_id": conversation_id, "timestamp": _now()})
                 except (ConversationNotFoundError, MessageConflictError, ValueError) as exc:

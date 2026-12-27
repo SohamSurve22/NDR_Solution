@@ -13,6 +13,7 @@ from app.agent.policy import PolicyEngine
 from app.agent.schemas import AddressComponents, AgentDecision, AgentIntent, DecisionType, ExtractedEntities, Intent, Language, is_placeholder_text
 from app.agent.state import customer_is_opted_out, load_state, save_state, authorize_automated_reply, record_customer_optout
 from app.models import Conversation
+from app.services.shipment_lookup import format_shipment_status_response, get_shipment_status
 
 
 class IntentProvider(Protocol):
@@ -68,26 +69,42 @@ class DeterministicMockIntentProvider:
         elif any(
             phrase in normalized
             for phrase in (
-                "not my order", "never ordered", "don't want it", "cancel it",
+                "not my order", "never ordered", "did not order", "didn't order", "didn't place", "don't want it", "cancel it",
                 "order hi nahi kiya", "cancel karo", "wapas bhej", "nahi chahiye",
                 "ऑर्डर नहीं", "वापस ले जाइए", "अब नहीं चाहिए", "रद्द",
                 "ஆர்டர் செய்யவில்லை", "ரத்து செய்யுங்கள்", "வேண்டாம்",
             )
         ):
             intent = Intent.ORDER_NOT_RECOGNIZED
-        elif normalized in {"yes", "yes i did", "i did", "correct", "haan", "haan sahi hai", "yes, correct", "confirm", "confirmed", "ok", "okay"}:
+        elif normalized in {"yes", "yes i did", "i did", "correct", "haan", "haan sahi hai", "yes, correct", "confirm", "confirmed", "ok", "okay", "हाँ", "ஆம்"}:
             return AgentIntent(
                 intent=Intent.ORDER_NOT_RECOGNIZED,
                 language=language,
                 confidence=1.0,
                 extracted_entities=ExtractedEntities(order_confirmation="yes"),
             )
-        elif normalized in {"no", "no i did not", "i did not", "not mine", "nahi"}:
+        elif normalized in {"no", "no i did not", "i did not", "i didn't", "not mine", "nahi", "na", "nah", "नहीं", "मैंने नहीं किया", "இல்லை"}:
             return AgentIntent(
                 intent=Intent.ORDER_NOT_RECOGNIZED,
                 language=language,
                 confidence=1.0,
                 extracted_entities=ExtractedEntities(order_confirmation="no"),
+            )
+        elif any(
+            phrase in normalized
+            for phrase in (
+                "where is my order", "where is my shipment", "where is my delivery", "where is the order",
+                "track my order", "track order", "track shipment", "tracking",
+                "delivery status", "order status", "shipment status", "what happened to my",
+                "when will it arrive", "has it been dispatched", "dispatched",
+                "show me", "status", "kahan hai", "kaha hai", "mera order", "order kahan",
+                "कहाँ है", "मेरा ऑर्डर", "स्टेटस", "எங்கே",
+            )
+        ):
+            return AgentIntent(
+                intent=Intent.DELIVERY_STATUS_QUERY,
+                language=language,
+                confidence=1.0,
             )
         elif any(
             word in normalized
@@ -187,6 +204,7 @@ class AgentOrchestrator:
     db: Session
     intent_provider: IntentProvider
     policy: PolicyEngine
+    tms_adapter: object | None = None
 
     def process(self, conversation_id: int, message: str, customer_phone_hmac: str | None = None) -> AgentDecision:
         """Classify and apply policy in the caller-owned transaction.
@@ -211,6 +229,15 @@ class AgentOrchestrator:
             return AgentDecision(decision_type=DecisionType.NO_ACTION, reason_code="automated_processing_blocked", automated_message_permitted=False)
         decision = self.policy.decide(intent, state)
         decision.intent = intent.intent
+        if intent.intent == Intent.DELIVERY_STATUS_QUERY and decision.automated_message_permitted:
+            snapshot = get_shipment_status(conversation_id, self.db, tms_adapter=self.tms_adapter)
+            decision = AgentDecision(
+                decision_type=DecisionType.NO_ACTION,
+                intent=Intent.DELIVERY_STATUS_QUERY,
+                customer_response=format_shipment_status_response(snapshot),
+                reason_code="shipment_status_retrieved" if snapshot.found else "shipment_status_unavailable",
+                automated_message_permitted=True,
+            )
         if decision.decision_type.value == "opt_out" and customer_phone_hmac:
             record_customer_optout(self.db, customer_phone_hmac)
         save_state(conversation, state)

@@ -151,6 +151,12 @@ class DemoConversationResponse(ApiModel):
     access_token_expires_in: int
 
 
+class SimulateCustomerResponse(ApiModel):
+    conversation_id: int
+    customer_access_token: str
+    access_token_expires_in: int
+
+
 class OperatorLoginRequest(ApiModel):
     username: Annotated[str, Field(min_length=1, max_length=100)]
     password: Annotated[str, Field(min_length=1, max_length=200)]

@@ -6,7 +6,7 @@ import hmac
 import os
 import secrets
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -17,11 +17,13 @@ from app.api.schemas import (
 )
 from app.core.auth import (
     CSRF_COOKIE,
+    CUSTOMER_SESSION_COOKIE,
     ROLE_CUSTOMER,
     ROLE_OPERATOR,
     SESSION_COOKIE,
     consume_conversation_access_token,
     create_session,
+    resolve_principal,
     revoke_session_by_token,
     utc_now,
     verify_password,
@@ -52,10 +54,17 @@ def _new_csrf_token() -> str:
     return secrets.token_urlsafe(32)
 
 
-def set_auth_cookies(response: Response, request: Request, raw_session: str, raw_csrf: str) -> None:
+def set_auth_cookies(
+    response: Response,
+    request: Request,
+    raw_session: str,
+    raw_csrf: str,
+    *,
+    cookie_name: str = SESSION_COOKIE,
+) -> None:
     secure = _cookie_secure(request)
     response.set_cookie(
-        key=SESSION_COOKIE,
+        key=cookie_name,
         value=raw_session,
         max_age=None,
         httponly=True,
@@ -74,10 +83,21 @@ def set_auth_cookies(response: Response, request: Request, raw_session: str, raw
     )
 
 
-def clear_auth_cookies(response: Response, request: Request) -> None:
+def clear_auth_cookies(
+    response: Response,
+    request: Request,
+    *,
+    clear_operator: bool = True,
+    clear_customer: bool = True,
+    clear_csrf: bool = True,
+) -> None:
     secure = _cookie_secure(request)
-    response.delete_cookie(SESSION_COOKIE, path="/", secure=secure, httponly=True, samesite="lax")
-    response.delete_cookie(CSRF_COOKIE, path="/", secure=secure, httponly=False, samesite="lax")
+    if clear_operator:
+        response.delete_cookie(SESSION_COOKIE, path="/", secure=secure, httponly=True, samesite="lax")
+    if clear_customer:
+        response.delete_cookie(CUSTOMER_SESSION_COOKIE, path="/", secure=secure, httponly=True, samesite="lax")
+    if clear_csrf:
+        response.delete_cookie(CSRF_COOKIE, path="/", secure=secure, httponly=False, samesite="lax")
 
 
 def csrf_token_valid(request: Request) -> bool:
@@ -128,7 +148,7 @@ def operator_login(
     except SQLAlchemyError as exc:
         db.rollback()
         raise HTTPException(status_code=503, detail="unable to create session") from exc
-    set_auth_cookies(response, request, raw_session, _new_csrf_token())
+    set_auth_cookies(response, request, raw_session, _issue_csrf(request), cookie_name=SESSION_COOKIE)
     return AuthMeResponse(role=ROLE_OPERATOR, username=operator.username)
 
 
@@ -153,27 +173,66 @@ def customer_session(
     except SQLAlchemyError as exc:
         db.rollback()
         raise HTTPException(status_code=503, detail="unable to create session") from exc
-    set_auth_cookies(response, request, raw_session, _new_csrf_token())
+    set_auth_cookies(response, request, raw_session, _issue_csrf(request), cookie_name=CUSTOMER_SESSION_COOKIE)
     return AuthMeResponse(role=ROLE_CUSTOMER, conversation_id=credential.conversation_id)
 
 
 @router.post("/logout")
-def logout(request: Request, response: Response, db: Session = Depends(get_db)) -> dict[str, bool]:
+def logout(
+    request: Request,
+    response: Response,
+    scope: str | None = Query(None),
+    db: Session = Depends(get_db),
+) -> dict[str, bool]:
+    clear_operator = scope in (None, "operator")
+    clear_customer = scope in (None, "customer")
     try:
-        revoke_session_by_token(db, request.cookies.get(SESSION_COOKIE))
+        if clear_operator:
+            revoke_session_by_token(db, request.cookies.get(SESSION_COOKIE))
+        if clear_customer:
+            revoke_session_by_token(db, request.cookies.get(CUSTOMER_SESSION_COOKIE))
         db.commit()
     except SQLAlchemyError as exc:
         db.rollback()
         raise HTTPException(status_code=503, detail="unable to revoke session") from exc
-    clear_auth_cookies(response, request)
+    remaining_other = (
+        (not clear_operator and bool(request.cookies.get(SESSION_COOKIE)))
+        or (not clear_customer and bool(request.cookies.get(CUSTOMER_SESSION_COOKIE)))
+    )
+    clear_auth_cookies(
+        response,
+        request,
+        clear_operator=clear_operator,
+        clear_customer=clear_customer,
+        clear_csrf=not remaining_other,
+    )
     return {"logged_out": True}
 
 
 @router.get("/me", response_model=AuthMeResponse)
-def me(request: Request, response: Response, db: Session = Depends(get_db)) -> AuthMeResponse:
-    from app.core.auth import resolve_principal
-
-    principal = resolve_principal(db, request.cookies.get(SESSION_COOKIE))
+def me(
+    request: Request,
+    response: Response,
+    scope: str | None = Query(None),
+    db: Session = Depends(get_db),
+) -> AuthMeResponse:
+    principal = None
+    if scope == "operator":
+        candidate = resolve_principal(db, request.cookies.get(SESSION_COOKIE))
+        if candidate is not None and candidate.role == ROLE_OPERATOR:
+            principal = candidate
+    elif scope == "customer":
+        candidate = resolve_principal(db, request.cookies.get(CUSTOMER_SESSION_COOKIE))
+        if candidate is None:
+            fallback = resolve_principal(db, request.cookies.get(SESSION_COOKIE))
+            if fallback is not None and fallback.role == ROLE_CUSTOMER:
+                candidate = fallback
+        if candidate is not None and candidate.role == ROLE_CUSTOMER:
+            principal = candidate
+    else:
+        principal = resolve_principal(db, request.cookies.get(CUSTOMER_SESSION_COOKIE))
+        if principal is None:
+            principal = resolve_principal(db, request.cookies.get(SESSION_COOKIE))
     if principal is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="authentication required")
     # Make sure the frontend always has a CSRF cookie that matches its header.

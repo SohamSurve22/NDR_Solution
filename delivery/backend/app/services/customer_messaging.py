@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 from sqlalchemy.orm import Session
@@ -142,16 +143,25 @@ def process_inbound_message(
         return MessageProcessingResult(message=inbound, created=True, decision=decision, action=payload.action)
 
     deterministic_fallback = DeterministicMockIntentProvider()
-    orchestrator = AgentOrchestrator(
-        db=db,
-        intent_provider=intent_provider or GeminiIntentProvider(fallback=deterministic_fallback),
-        policy=policy or PolicyEngine(),
-    )
-    decision = orchestrator.process(
-        conversation_id,
-        payload.text,
-        customer_phone_hmac=_customer_phone_hmac(conversation),
-    )
+    tms_adapter = None
+    if os.getenv("TMS_ADAPTER", "mock").strip().lower() == "real":
+        from app.core.tms import create_tms_adapter
+        tms_adapter = create_tms_adapter()
+    try:
+        orchestrator = AgentOrchestrator(
+            db=db,
+            intent_provider=intent_provider or GeminiIntentProvider(fallback=deterministic_fallback),
+            policy=policy or PolicyEngine(),
+            tms_adapter=tms_adapter,
+        )
+        decision = orchestrator.process(
+            conversation_id,
+            payload.text,
+            customer_phone_hmac=_customer_phone_hmac(conversation),
+        )
+    finally:
+        if tms_adapter is not None and hasattr(tms_adapter, "close"):
+            tms_adapter.close()
 
     if decision.decision_type == DecisionType.OPT_OUT:
         _cancel_pending_outbound(db, conversation_id)

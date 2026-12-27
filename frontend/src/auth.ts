@@ -20,12 +20,14 @@ export async function authFetch(input: string, init: RequestInit = {}): Promise<
   return fetch(input, { ...init, headers, credentials: "include" });
 }
 
-export async function getMe(): Promise<AuthMe | null> {
-  const response = await authFetch("/api/v1/auth/me");
+export async function getMe(scope?: "operator" | "customer"): Promise<AuthMe | null> {
+  const query = scope ? `?scope=${scope}` : "";
+  const response = await authFetch(`/api/v1/auth/me${query}`);
   if (!response.ok) return null;
   return (await response.json()) as AuthMe;
 }
 
-export async function logout(): Promise<void> {
-  await authFetch("/api/v1/auth/logout", { method: "POST" });
+export async function logout(scope?: "operator" | "customer"): Promise<void> {
+  const query = scope ? `?scope=${scope}` : "";
+  await authFetch(`/api/v1/auth/logout${query}`, { method: "POST" });
 }

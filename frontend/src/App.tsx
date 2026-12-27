@@ -175,7 +175,7 @@ function Dashboard({ onLogout, username }: { onLogout: () => void; username?: st
     let retryTimer: number | undefined;
     const connect = () => {
       if (cancelled) return;
-      const socket = new WebSocket(`${base.href.replace(/\/$/, "")}/ws/conversations/${detail.conversation_id}`);
+      const socket = new WebSocket(`${base.href.replace(/\/$/, "")}/ws/conversations/${detail.conversation_id}?client=operator`);
       operatorSocket.current = socket;
       socket.onopen = () => socket.send(JSON.stringify({ version: "1", type: "conversation.join", conversation_id: detail.conversation_id }));
       socket.onmessage = (event) => {
@@ -212,6 +212,16 @@ function Dashboard({ onLogout, username }: { onLogout: () => void; username?: st
     if (!operatorText.trim()) return;
     sendOperatorEvent("message.send", operatorText.trim());
     setOperatorText("");
+  };
+
+  const simulateCustomer = async (conversationId: number) => {
+    try {
+      setError("");
+      const result = await api<{ conversation_id: number; customer_access_token: string }>(`/operator/conversations/${conversationId}/simulate-customer`, { method: "POST" });
+      window.open(`/chat#sim_token=${encodeURIComponent(result.customer_access_token)}`, "_blank", "noopener");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Unable to start customer simulation");
+    }
   };
 
   const title = useMemo(() => detail ? `${detail.brand} · ${detail.awb_masked || detail.awb}` : "Conversation inbox", [detail]);
@@ -316,7 +326,12 @@ function Dashboard({ onLogout, username }: { onLogout: () => void; username?: st
                   <p className="mt-1 text-xs text-slate-500">Shipment: {detail.shipment_status} · Payment: {detail.payment_mode}{detail.ndr_reason ? ` · NDR: ${detail.ndr_reason.replaceAll("_", " ")}` : ""}</p>
                   <div className="mt-2 flex flex-wrap gap-2"><Status value={detail.conversation_status} /><Status value={detail.resolution_status} />{detail.tms_writeback_status && <Status value={detail.tms_writeback_status} />}</div>
                 </div>
-                <UserRound className={detail.human_takeover ? "text-violet-600" : "text-slate-300"} />
+                <div className="flex items-center gap-2">
+                  {detail.conversation_status !== "closed" && detail.resolution_status !== "opted_out" && (
+                    <button onClick={() => void simulateCustomer(detail.conversation_id)} className="rounded-lg bg-[#075e54] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#064e47]">Simulate customer</button>
+                  )}
+                  <UserRound className={detail.human_takeover ? "text-violet-600" : "text-slate-300"} />
+                </div>
               </div>
               <div className="max-h-[340px] space-y-3 overflow-auto p-4">
                 {detail.messages.map(m => <div key={m.message_id} className={`rounded-lg p-3 text-sm ${m.direction === "INBOUND" ? "mr-8 bg-slate-100" : "ml-8 bg-cyan-50"}`}><div className="mb-1 text-[11px] font-semibold uppercase text-slate-500">{m.direction} · {m.message_kind || "message"}</div>{m.body}</div>)}
@@ -375,7 +390,26 @@ function App() {
   const [me, setMe] = useState<AuthMe | null | undefined>(undefined);
   useEffect(() => {
     let cancelled = false;
-    getMe().then((value) => { if (!cancelled) setMe(value); }).catch(() => { if (!cancelled) setMe(null); });
+    const hash = window.location.hash;
+    const match = hash.match(/sim_token=([^&]+)/);
+    if (match) {
+      const token = decodeURIComponent(match[1]);
+      window.history.replaceState(null, "", "/chat");
+      authFetch(`${API}/auth/customer/session`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ access_token: token }),
+      })
+        .then(async (res) => {
+          if (!res.ok) throw new Error("Invalid simulation token");
+          return res.json() as Promise<AuthMe>;
+        })
+        .then((value) => { if (!cancelled) setMe(value); })
+        .catch(() => { if (!cancelled) setMe(null); });
+      return () => { cancelled = true; };
+    }
+    const scope = window.location.pathname.startsWith("/chat") ? "customer" : "operator";
+    getMe(scope).then((value) => { if (!cancelled) setMe(value); }).catch(() => { if (!cancelled) setMe(null); });
     return () => { cancelled = true; };
   }, []);
   useEffect(() => {
@@ -386,8 +420,8 @@ function App() {
   }, [me]);
   if (me === undefined) return <div className="flex min-h-screen items-center justify-center text-sm text-slate-500">Checking your session…</div>;
   if (me === null) return <Login onAuthenticated={setMe} />;
-  if (me.role === "CUSTOMER") return <CustomerChat me={me} onLogout={async () => { await logout().catch(() => undefined); setMe(null); }} />;
-  return <Dashboard username={me.username} onLogout={async () => { await logout().catch(() => undefined); window.history.replaceState(null, "", "/"); setMe(null); }} />;
+  if (me.role === "CUSTOMER") return <CustomerChat me={me} onLogout={async () => { await logout("customer").catch(() => undefined); setMe(null); }} />;
+  return <Dashboard username={me.username} onLogout={async () => { await logout("operator").catch(() => undefined); window.history.replaceState(null, "", "/"); setMe(null); }} />;
 }
 
 export default App;

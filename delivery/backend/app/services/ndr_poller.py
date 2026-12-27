@@ -206,6 +206,12 @@ def initiate_rescue_conversation(
         return None
     message.channel_message_id = init_message_id
     message.message_kind = "initial_ndr"
+    if _reason_bucket(ndr_event.reason_code) == "refused" and not conversation.pending_action:
+        conversation.pending_action = {
+            "action": "order_not_recognized_confirmation",
+            "status": "pending",
+        }
+        conversation.status = "awaiting_customer"
     conversation.last_message_at = datetime.now(timezone.utc)
     db.flush()
     return message

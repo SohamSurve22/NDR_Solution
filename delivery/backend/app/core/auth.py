@@ -19,6 +19,7 @@ ROLE_OPERATOR = "OPERATOR"
 VALID_ROLES = {ROLE_CUSTOMER, ROLE_OPERATOR}
 
 SESSION_COOKIE = "dellivery_session"
+CUSTOMER_SESSION_COOKIE = "dellivery_customer_session"
 CSRF_COOKIE = "dellivery_csrf"
 CSRF_HEADER = "X-CSRF-Token"
 
